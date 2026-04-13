@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Send, Minimize2, Maximize2, X, MoreVertical, Trash, Type, Image as ImageIcon, Smile, Link, Lock } from "lucide-react";
 import { RecipientSelector } from "./RecipientSelector";
 import { FileAttachment } from "./FileAttachment";
@@ -17,9 +17,11 @@ interface EmailComposerProps {
   onSent?: () => void;
   isOpen: boolean;
   onClose: () => void;
+  initialDraft?: any;
 }
 
-export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
+export function EmailComposer({ onSent, isOpen, onClose, initialDraft }: EmailComposerProps) {
+  // Original Form State
   const [selectedRecipients, setSelectedRecipients] = useState<Recipient[]>([]);
   const [subject, setSubject] = useState("");
   const [content, setContent] = useState("");
@@ -27,6 +29,59 @@ export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
   const [sendStatus, setSendStatus] = useState<"idle" | "sending" | "success" | "error">("idle");
   const [statusMsg, setStatusMsg] = useState("");
   const [isMinimized, setIsMinimized] = useState(false);
+
+  // Draft State
+  const [draftId, setDraftId] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
+
+  // Load initial draft if provided
+  useEffect(() => {
+    if (initialDraft && isOpen) {
+      setSubject(initialDraft.subject || "");
+      setContent(initialDraft.text || "");
+      setDraftId(initialDraft._id || null);
+      if (initialDraft.recipients) {
+        setSelectedRecipients(initialDraft.recipients.map((email: string) => ({ 
+          email, 
+          name: email.split('@')[0] 
+        })));
+      }
+    }
+  }, [initialDraft, isOpen]);
+
+  // Auto-save logic (2s debounce)
+  useEffect(() => {
+    if (!isOpen || (subject === "" && content === "" && selectedRecipients.length === 0)) return;
+
+    setSaveStatus("saving");
+    const timeout = setTimeout(async () => {
+      try {
+        const draftData = {
+          draftId,
+          subject,
+          text: content,
+          recipients: selectedRecipients.map((r) => r.email),
+          attachments: attachments.map((a) => ({ filename: a.file.name, size: a.file.size })),
+        };
+
+        const res = await fetch("/api/drafts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(draftData),
+        });
+
+        const data = await res.json();
+        if (data.draft?._id) setDraftId(data.draft._id);
+        setSaveStatus("saved");
+        setTimeout(() => setSaveStatus("idle"), 2000);
+      } catch (error) {
+        console.error("Draft save error:", error);
+        setSaveStatus("idle");
+      }
+    }, 2000);
+
+    return () => clearTimeout(timeout);
+  }, [subject, content, selectedRecipients, attachments, isOpen, draftId]);
 
   const handleAddAttachments = (files: FileList | null) => {
     if (!files) return;
@@ -63,6 +118,11 @@ export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
 
       if (!res.ok) throw new Error(data.error ?? "Send failed");
 
+      // Delete draft if exists
+      if (draftId) {
+        await fetch(`/api/drafts?id=${draftId}`, { method: "DELETE" });
+      }
+
       setSendStatus("success");
       setStatusMsg(`Sent successfully!`);
       
@@ -71,6 +131,7 @@ export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
       setSubject("");
       setContent("");
       setAttachments([]);
+      setDraftId(null);
       onSent?.();
       
       setTimeout(() => {
@@ -119,10 +180,21 @@ export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
             onClick={() => setIsMinimized(!isMinimized)}
           >
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
-              <span className="text-sm font-bold text-gray-700 dark:text-zinc-200">
-                {subject || "New Message"}
-              </span>
+              <span className={cn(
+                "w-2 h-2 rounded-full",
+                saveStatus === "saving" ? "bg-amber-400 animate-pulse" : 
+                saveStatus === "saved" ? "bg-green-500" : "bg-blue-500"
+              )} />
+              <div className="flex flex-col">
+                <span className="text-[11px] font-bold text-gray-700 dark:text-zinc-200 truncate max-w-[150px]">
+                  {subject || "New Message"}
+                </span>
+                {saveStatus !== "idle" && (
+                  <span className="text-[9px] text-gray-400 font-medium">
+                    {saveStatus === "saving" ? "Saving..." : "Saved to drafts"}
+                  </span>
+                )}
+              </div>
             </div>
             <div className="flex items-center gap-1 sm:gap-2">
               <button 
@@ -179,7 +251,7 @@ export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
 
               {/* Footer */}
               <div className="px-4 py-4 border-t border-gray-100 dark:border-zinc-800 flex flex-col sm:flex-row items-center justify-between gap-4 bg-white dark:bg-zinc-900 pb-safe">
-                <div className="flex items-center gap-3 w-full sm:w-auto">
+                <div className="flex items-center gap-3 w-full sm:auto">
                   <button 
                     onClick={handleSend}
                     disabled={sendStatus === "sending"}
@@ -218,13 +290,17 @@ export function EmailComposer({ onSent, isOpen, onClose }: EmailComposerProps) {
                     <button title="More options" className="p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-lg">
                       <MoreVertical size={18} />
                     </button>
-                    <button title="Discard draft" className="p-2 text-gray-500 hover:bg-red-50 dark:hover:bg-red-900/10 hover:text-red-500 rounded-lg" onClick={() => {
+                    <button title="Discard draft" className="p-2 text-gray-500 hover:bg-red-50 dark:hover:bg-red-900/10 hover:text-red-500 rounded-lg" onClick={async () => {
                       if (confirm("Discard draft?")) {
+                        if (draftId) {
+                          await fetch(`/api/drafts?id=${draftId}`, { method: "DELETE" });
+                        }
                         onClose();
                         setSubject("");
                         setContent("");
                         setSelectedRecipients([]);
                         setAttachments([]);
+                        setDraftId(null);
                       }
                     }}>
                       <Trash size={18} />
